@@ -31,6 +31,72 @@ typedef struct _NVCTL_ENCRYPTED_PACKET_HEADER {
     // encrypted NVCTL_ENET_PACKET_HEADER_V2 and payload data follow
 } NVCTL_ENCRYPTED_PACKET_HEADER, *PNVCTL_ENCRYPTED_PACKET_HEADER;
 
+#define DS_ADAPTIVE_TRIGGER_PAYLOAD_LENGTH (2 + 1 + 1 + 1 + 10 + 10)
+
+typedef struct {
+    uint16_t controllerNumber;
+    uint8_t eventFlags;
+    uint8_t typeLeft;
+    uint8_t typeRight;
+    uint8_t left[10];
+    uint8_t right[10];
+} DS_ADAPTIVE_TRIGGER_PARSED;
+
+static bool validateEncryptedEnvelopeLength(int actual, int expected) {
+    return actual == expected;
+}
+
+static bool validateAndNormalizeAuthenticatedV2Plaintext(uint8_t* plaintext, int plaintextLength, int* normalizedLength) {
+    PNVCTL_ENET_PACKET_HEADER_V2 header;
+    int authenticatedPayloadLength;
+
+    if (plaintextLength < (int)sizeof(*header)) {
+        return false;
+    }
+
+    header = (PNVCTL_ENET_PACKET_HEADER_V2)plaintext;
+    authenticatedPayloadLength = plaintextLength - sizeof(*header);
+    if (LE16(header->payloadLength) != authenticatedPayloadLength) {
+        return false;
+    }
+
+    memmove(plaintext + sizeof(NVCTL_ENET_PACKET_HEADER_V1),
+            plaintext + sizeof(NVCTL_ENET_PACKET_HEADER_V2),
+            authenticatedPayloadLength);
+    *normalizedLength = plaintextLength - (sizeof(NVCTL_ENET_PACKET_HEADER_V2) - sizeof(NVCTL_ENET_PACKET_HEADER_V1));
+    return true;
+}
+
+static bool parseAdaptiveTriggerV1Payload(const uint8_t* payload, size_t length, DS_ADAPTIVE_TRIGGER_PARSED* parsed) {
+    BYTE_BUFFER bb;
+
+    if (length != DS_ADAPTIVE_TRIGGER_PAYLOAD_LENGTH) {
+        return false;
+    }
+
+    BbInitializeWrappedBuffer(&bb, (char*)payload, 0, (int)length, BYTE_ORDER_LITTLE);
+    return BbGet16(&bb, &parsed->controllerNumber) &&
+           BbGet8(&bb, &parsed->eventFlags) &&
+           BbGet8(&bb, &parsed->typeLeft) &&
+           BbGet8(&bb, &parsed->typeRight) &&
+           BbGetBytes(&bb, parsed->left, sizeof(parsed->left)) &&
+           BbGetBytes(&bb, parsed->right, sizeof(parsed->right));
+}
+
+#ifdef MOONLIGHT_UNIT_TEST
+bool LiTestValidateEncryptedControlLength(int actual, int expected) {
+    return validateEncryptedEnvelopeLength(actual, expected);
+}
+
+bool LiTestNormalizeAuthenticatedV2Control(uint8_t* plaintext, int plaintextLength, int* normalizedLength) {
+    return validateAndNormalizeAuthenticatedV2Plaintext(plaintext, plaintextLength, normalizedLength);
+}
+
+bool LiTestParseAdaptiveTriggerPayload(const uint8_t* payload, size_t length, DS_ADAPTIVE_TRIGGER_PARSED* parsed) {
+    return parseAdaptiveTriggerV1Payload(payload, length, parsed);
+}
+#endif
+
 typedef struct _QUEUED_REFERENCE_FRAME_CONTROL {
     uint32_t startFrame;
     uint32_t endFrame;
@@ -602,9 +668,8 @@ static bool decryptControlMessageToV1(PNVCTL_ENCRYPTED_PACKET_HEADER encPacket, 
 
     // Make sure the host isn't lying to us about the packet length
     int expectedEncLength = encPacket->length + sizeof(encPacket->encryptedHeaderType) + sizeof(encPacket->length);
-    LC_ASSERT(encPacketLength == expectedEncLength);
-    if (encPacketLength < expectedEncLength) {
-        Limelog("Length exceeds packet boundary (needed %d, got %d)\n", expectedEncLength, encPacketLength);
+    if (!validateEncryptedEnvelopeLength(encPacketLength, expectedEncLength)) {
+        Limelog("Encrypted packet length mismatch (expected %d, got %d)\n", expectedEncLength, encPacketLength);
         return false;
     }
 
@@ -656,8 +721,12 @@ static bool decryptControlMessageToV1(PNVCTL_ENCRYPTED_PACKET_HEADER encPacket, 
 
     // Now we do an in-place V2 to V1 header conversion, so our existing parsing code doesn't have to change.
     // All we need to do is eliminate the new length field in V2 by shifting everything by 2 bytes.
-    memmove(((unsigned char*)*packet) + 2, ((unsigned char*)*packet) + 4, plaintextLength - 4);
-    *packetLength = plaintextLength - 2;
+    if (!validateAndNormalizeAuthenticatedV2Plaintext((uint8_t*)*packet, plaintextLength, packetLength)) {
+        Limelog("Authenticated control payload length mismatch\n");
+        free(*packet);
+        *packet = NULL;
+        return false;
+    }
 
     return true;
 }
@@ -1078,13 +1147,19 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
         queuedCb->typeIndex = IDX_HDR_INFO;
     }
     else if (ctlHdr->type == packetTypes[IDX_DS_ADAPTIVE_TRIGGERS]){
-        BbGet16(&bb, &queuedCb->data.dsAdaptiveTrigger.controllerNumber);
-        BbGet8(&bb, &queuedCb->data.dsAdaptiveTrigger.eventFlags);
-        BbGet8(&bb, &queuedCb->data.dsAdaptiveTrigger.typeLeft);
-        BbGet8(&bb, &queuedCb->data.dsAdaptiveTrigger.typeRight);
+        DS_ADAPTIVE_TRIGGER_PARSED parsed;
 
-        BbGetBytes(&bb, queuedCb->data.dsAdaptiveTrigger.left, DS_EFFECT_PAYLOAD_SIZE);
-        BbGetBytes(&bb, queuedCb->data.dsAdaptiveTrigger.right, DS_EFFECT_PAYLOAD_SIZE);
+        if (!parseAdaptiveTriggerV1Payload((uint8_t*)(ctlHdr + 1), packetLength - sizeof(*ctlHdr), &parsed)) {
+            free(queuedCb);
+            return;
+        }
+
+        queuedCb->data.dsAdaptiveTrigger.controllerNumber = parsed.controllerNumber;
+        queuedCb->data.dsAdaptiveTrigger.eventFlags = parsed.eventFlags;
+        queuedCb->data.dsAdaptiveTrigger.typeLeft = parsed.typeLeft;
+        queuedCb->data.dsAdaptiveTrigger.typeRight = parsed.typeRight;
+        memcpy(queuedCb->data.dsAdaptiveTrigger.left, parsed.left, sizeof(parsed.left));
+        memcpy(queuedCb->data.dsAdaptiveTrigger.right, parsed.right, sizeof(parsed.right));
         queuedCb->typeIndex = IDX_DS_ADAPTIVE_TRIGGERS;
     }
     else {

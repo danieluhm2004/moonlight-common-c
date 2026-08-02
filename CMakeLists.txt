@@ -7,6 +7,7 @@ set(CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 
 option(USE_MBEDTLS "Use MbedTLS instead of OpenSSL" OFF)
 option(CODE_ANALYSIS "Run code analysis during compilation" OFF)
+option(MOONLIGHT_UNIT_TEST "Build internal unit test helpers" OFF)
 
 SET(CMAKE_C_STANDARD 11)
 
@@ -117,3 +118,15 @@ target_include_directories(moonlight-common-c SYSTEM PRIVATE
 )
 
 target_compile_definitions(moonlight-common-c PRIVATE HAS_SOCKLEN_T)
+
+if (MOONLIGHT_UNIT_TEST)
+  target_compile_definitions(moonlight-common-c PRIVATE MOONLIGHT_UNIT_TEST)
+endif()
+
+include(CTest)
+
+if (BUILD_TESTING AND MOONLIGHT_UNIT_TEST)
+  add_executable(adaptive_trigger_parser_test test/adaptive_trigger_parser_test.c)
+  target_link_libraries(adaptive_trigger_parser_test PRIVATE moonlight-common-c)
+  add_test(NAME adaptive_trigger_parser COMMAND adaptive_trigger_parser_test)
+endif()
